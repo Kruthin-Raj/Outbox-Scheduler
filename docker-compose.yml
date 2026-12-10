@@ -1,0 +1,23 @@
+# Optional: run Redis and MongoDB in Docker instead of installing them.
+#   docker compose up -d
+services:
+  redis:
+    image: redis:7-alpine
+    # appendonly = write every change to disk, so delayed jobs survive a Redis restart.
+    # noeviction = never silently drop keys when memory is full (BullMQ requires this).
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+
+  mongo:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+
+volumes:
+  redis-data:
+  mongo-data:
