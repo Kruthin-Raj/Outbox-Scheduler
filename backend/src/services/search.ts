@@ -98,11 +98,25 @@ async function ensureReady(): Promise<boolean> {
   return ready;
 }
 
-export async function indexEmails(emails: IndexableEmail[]): Promise<void> {
+/**
+ * Indexes emails. `waitForSearch` makes the request return only once the new documents
+ * are searchable (Elasticsearch refreshes about once a second), so a campaign can be
+ * found straight after it is created. Bulk backfills skip the wait.
+ */
+export async function indexEmails(emails: IndexableEmail[], opts: { waitForSearch?: boolean } = {}): Promise<void> {
   const c = es();
   if (!c || emails.length === 0 || !(await ensureReady())) return;
+  const operations = emails.flatMap((e) => [{ index: { _index: INDEX, _id: e.id } }, toDoc(e)]);
   try {
-    const res = await c.bulk({ operations: emails.flatMap((e) => [{ index: { _index: INDEX, _id: e.id } }, toDoc(e)]) });
+    let res;
+    try {
+      res = await c.bulk({ operations, ...(opts.waitForSearch ? { refresh: 'wait_for' as const } : {}) });
+    } catch (err) {
+      if (!opts.waitForSearch) throw err;
+      // Some hosted offerings restrict the refresh parameter; index without waiting.
+      log.warn(`search: indexing with refresh=wait_for failed (${errMsg(err)}), retrying without it`);
+      res = await c.bulk({ operations });
+    }
     if (res.errors) log.warn('search: some emails failed to index');
   } catch (err) {
     log.warn(`search: indexing failed (${errMsg(err)})`);

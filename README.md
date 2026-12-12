@@ -2,6 +2,16 @@
 
 A production-style email scheduler with a dashboard: schedule a campaign for a start time, and the system sends one email per recipient through Ethereal SMTP. It enforces hourly limits and a minimum delay between sends, survives restarts without losing or duplicating emails, and posts a Slack alert when a sender hits its hourly limit.
 
+> **Live link: not hosted yet. The app runs locally, and the demo video shows every feature.**
+> No free host could run this project as-is. It needs:
+> - an **always-on BullMQ worker** to send the delayed emails, which rules out serverless hosts such as Vercel and Netlify;
+> - **outbound SMTP on port 587** for Ethereal, which Render's and Railway's free tiers block;
+> - **HTTPS** for the Google and Slack OAuth callbacks.
+>
+> The remaining free options (Koyeb, Fly.io, Oracle Cloud, Azure, Heroku, DigitalOcean) now require a payment card or a verified college email, which I couldn't provide in time. The code is ready to deploy as one service (`npm run build`, then `npm start`) on any host that allows a long-running process. See [8. Hosting](#8-hosting) for details, and [3](#3-running-the-backend) / [4](#4-running-the-frontend) to run it locally.
+>
+> **Demo video:** linked in the submission form.
+
 | Layer | Stack |
 |---|---|
 | Backend | Node.js 20+, **TypeScript**, **Express 5**, **BullMQ** on **Redis**, **PostgreSQL** (`pg`, plain SQL with migrations), **Elasticsearch 9**, Nodemailer → **Ethereal**, Bull Board |
@@ -62,6 +72,9 @@ sudo -u postgres createdb -O outbox outbox_scheduler
 # Elasticsearch 9: official apt repository (https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-elasticsearch-with-debian-package)
 # then in /etc/elasticsearch/elasticsearch.yml for local development:
 #   discovery.type: single-node, network.host: 127.0.0.1, xpack.security.enabled: false
+# and so Windows can reach it through WSL's localhost forwarding (Java otherwise listens on IPv6):
+echo '-Djava.net.preferIPv4Stack=true' | sudo tee /etc/elasticsearch/jvm.options.d/ipv4.options
+sudo systemctl enable --now elasticsearch
 ```
 
 > WSL shuts Ubuntu down when nothing is running in it. `npm run services:wsl` (or `npm run dev:wsl`) waits until Redis, Postgres and Elasticsearch answer, then keeps WSL awake while you work.
@@ -93,11 +106,19 @@ It's safe to re-run: it only fills in values that are still empty. Then set `DAT
 
 ### Slack alerts (OAuth)
 
-1. At <https://api.slack.com/apps>, **Create New App → From scratch**, and pick your workspace.
-2. Under **OAuth & Permissions**:
-   - add the **Redirect URL** `https://<your-app>/api/integrations/slack/callback` (Slack requires **https**, so use the deployed URL or a tunnel);
-   - add the bot scope **`incoming-webhook`**.
+1. At <https://api.slack.com/apps>, **Create New App → From scratch**, and pick your workspace. Under **Incoming Webhooks**, switch **Activate Incoming Webhooks** on.
+2. Under **OAuth & Permissions → Scopes**, add the bot scope **`incoming-webhook`**.
 3. Copy **Client ID** and **Client Secret** from *Basic Information* into `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET`.
+4. Add the **Redirect URL** under **OAuth & Permissions**. Slack only accepts **https** addresses.
+   - **Deployed:** `https://<your-app>/api/integrations/slack/callback`.
+   - **Running locally:** open a free HTTPS tunnel to the API with [Cloudflare's quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). No account is needed.
+     ```bash
+     winget install --id Cloudflare.cloudflared     # once (Windows)
+     cloudflared tunnel --url http://localhost:4000  # prints https://<random>.trycloudflare.com
+     ```
+     Put the printed address in `SLACK_REDIRECT_BASE_URL` and restart the backend. Add `https://<random>.trycloudflare.com/api/integrations/slack/callback` as the Redirect URL in Slack.
+
+     Only Slack's callback goes through the tunnel. You keep using the app on <http://localhost:5173>, and Google sign-in is unchanged. The tunnel address changes each time you start it, so update both places when it does.
 
 ### Environment variables (`backend/.env`)
 
@@ -113,6 +134,7 @@ It's safe to re-run: it only fills in values that are still empty. Then set `DAT
 | `JWT_SECRET` / `JWT_EXPIRES_IN` | generated / `7d` | Session tokens |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | – | Google sign-in |
 | `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` | – | Slack connect |
+| `SLACK_REDIRECT_BASE_URL` | = `API_PUBLIC_URL` | https base for the Slack callback only (a tunnel when running locally) |
 | `SMTP_HOST` / `SMTP_PORT` | `smtp.ethereal.email` / `587` | SMTP server |
 | `ETHEREAL_SENDERS` | generated (3) | Sender accounts, `user:pass,user:pass` |
 | `WORKER_CONCURRENCY` | `5` | Jobs one worker process handles in parallel |
@@ -327,15 +349,19 @@ Every email is indexed (recipient, subject, plain-text body, sender, status, use
 
 ## 8. Hosting
 
-One web service runs `npm run build` and then `npm start`. That serves the API, the worker and the website together, so there's one URL. It needs:
-- a Postgres URL;
-- a Redis URL (noeviction);
-- optionally an Elasticsearch URL + API key;
-- the same environment variables as above, with `APP_URL` set to the public URL.
+**There is no live deployment; the project is submitted as code plus a demo video.** The app needs three things from a host:
+- **A process that runs all the time.** The BullMQ worker must be awake to send delayed emails, so serverless platforms such as Vercel and Netlify can only host the website.
+- **Outbound SMTP on port 587** for Ethereal. Many free tiers block it: Render's free web services block 25/465/587, and Railway only allows SMTP on paid plans. Ethereal's other port, 2525, belongs to a different service and rejects these accounts.
+- **HTTPS**, for the Google and Slack OAuth callbacks.
 
-Remember to add `<APP_URL>/api/auth/google/callback` in Google and `<APP_URL>/api/integrations/slack/callback` in Slack.
+The free hosts I tried either block SMTP, or need a payment card or a verified college email to sign up. Koyeb, for example, stopped free sign-ups in February 2026.
 
-> Some free hosts block outbound SMTP (Render's free web services block ports 25/465/587, for example). Ethereal needs port 587, so pick a host that allows it.
+The app is ready for a standard host (a small VM, or any container platform with a persistent process):
+1. Run `npm run build`, then `npm start`. That serves the API, the worker and the website together, so there's one URL.
+2. Provide a Postgres URL, a Redis URL (eviction policy `noeviction`) and, optionally, an Elasticsearch URL + API key.
+3. Set the variables from section 2, with `APP_URL` set to the public https URL.
+4. Add `<APP_URL>/api/auth/google/callback` in Google and `<APP_URL>/api/integrations/slack/callback` in Slack.
+5. Set `BULL_BOARD_USER` / `BULL_BOARD_PASS` to protect the queue dashboard.
 
 ---
 
@@ -354,7 +380,7 @@ Remember to add `<APP_URL>/api/auth/google/callback` in Google and `<APP_URL>/ap
 - **Elasticsearch is best-effort.** Indexing failures are logged, and search falls back to Postgres. Postgres remains the source of truth.
 - **Plain SQL with a small migration runner** instead of an ORM. The queries that matter (bulk insert with `unnest`, the atomic claim) are explicit and easy to review.
 - **No automated unit-test suite.** Behaviour was verified with end-to-end scripts against the running system:
-  - 50 API checks: auth, validation, ownership, scheduling, delay, cancel, star, search, hourly limit with deferral, stats, Slack endpoints, Bull Board, SPA fallback;
+  - 52 API checks: auth, validation, ownership, scheduling, delay and send order, cancel, star, Elasticsearch search (typos, per user), hourly limit with deferral, stats, Slack endpoints, Bull Board, SPA fallback;
   - the pacing test;
   - the restart-with-a-deleted-job test;
   - a Slack test against a mock webhook: one alert per window, test message, revoked webhook, disconnect.

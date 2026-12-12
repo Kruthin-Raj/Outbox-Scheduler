@@ -11,7 +11,7 @@ import type { LimitKind } from './rateLimiter.js';
  */
 export const slackConfigured = () => Boolean(env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET);
 
-export const slackRedirectUri = () => `${env.apiPublicUrl}/api/integrations/slack/callback`;
+export const slackRedirectUri = () => `${env.slackRedirectBase}/api/integrations/slack/callback`;
 
 export function slackAuthorizeUrl(state: string): string {
   const params = new URLSearchParams({

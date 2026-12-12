@@ -93,6 +93,7 @@ emailsRouter.post('/', async (req, res) => {
       scheduledAt: e.scheduledAt,
       sentAt: null,
     })),
+    { waitForSearch: true },
   );
 
   res.status(201).json({

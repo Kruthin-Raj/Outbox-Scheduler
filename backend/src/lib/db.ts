@@ -75,7 +75,7 @@ export async function migrate(): Promise<void> {
 }
 
 /** On startup, wait for Postgres (e.g. still booting in WSL/Docker) instead of crashing. */
-export async function waitForDb(timeoutMs = 30_000): Promise<void> {
+export async function waitForDb(timeoutMs = 120_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   for (let attempt = 1; ; attempt++) {
     try {

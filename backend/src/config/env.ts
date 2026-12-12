@@ -32,6 +32,9 @@ const schema = z.object({
   GOOGLE_CLIENT_SECRET: str(''),
   SLACK_CLIENT_ID: str(''),
   SLACK_CLIENT_SECRET: str(''),
+  // Optional https base for the Slack callback only (Slack requires https). Lets you run
+  // the app on http://localhost and point just this callback at an https tunnel to the API.
+  SLACK_REDIRECT_BASE_URL: str(''),
 
   SMTP_HOST: str('smtp.ethereal.email'),
   SMTP_PORT: int(587),
@@ -81,11 +84,13 @@ function parseSenders(): SenderCredentials[] {
 }
 
 const appUrl = trimSlash(raw.APP_URL);
+const apiPublicUrl = trimSlash(raw.API_PUBLIC_URL || appUrl);
 
 export const env = {
   ...raw,
   appUrl,
-  apiPublicUrl: trimSlash(raw.API_PUBLIC_URL || appUrl),
+  apiPublicUrl,
+  slackRedirectBase: trimSlash(raw.SLACK_REDIRECT_BASE_URL || apiPublicUrl),
   corsOrigins: (raw.CLIENT_ORIGIN || appUrl).split(',').map((o) => trimSlash(o.trim())).filter(Boolean),
   etherealSenders: parseSenders(),
 };
