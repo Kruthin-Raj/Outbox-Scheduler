@@ -2,12 +2,17 @@
   "name": "outbox-email-scheduler",
   "version": "1.0.0",
   "private": true,
-  "description": "Email scheduler: Express + BullMQ + Redis + MongoDB backend, React dashboard, Ethereal SMTP",
+  "description": "Email scheduler: Express + BullMQ + Redis + PostgreSQL + Elasticsearch backend, React dashboard, Ethereal SMTP",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "setup": "npm install && npm install --prefix backend && npm install --prefix frontend && npm run setup --prefix backend",
-    "redis:wsl": "wsl -d Ubuntu --exec sh -c \"until redis-cli ping >/dev/null 2>&1; do sleep 0.5; done; echo Redis is up - keep this running; exec sleep infinity\"",
+    "build": "npm install --prefix backend --include=dev && npm install --prefix frontend --include=dev && npm run build --prefix frontend",
+    "start": "npm start --prefix backend",
+    "services:wsl": "wsl -d Ubuntu --exec sh ./scripts/wsl-services.sh",
     "dev": "concurrently -n backend,frontend -c cyan,green \"npm run dev --prefix backend\" \"npm run dev --prefix frontend\"",
-    "dev:wsl": "concurrently -n redis,backend,frontend -c red,cyan,green \"npm run redis:wsl\" \"npm run dev --prefix backend\" \"npm run dev --prefix frontend\"",
+    "dev:wsl": "concurrently -n services,backend,frontend -c red,cyan,green \"npm run services:wsl\" \"npm run dev --prefix backend\" \"npm run dev --prefix frontend\"",
     "load-test": "npm run load-test --prefix backend --"
   },
   "devDependencies": {

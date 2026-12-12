@@ -1,25 +1,39 @@
 # Outbox Email Scheduler
 
-Schedule emails for a future time and have them sent automatically, reliably and at a controlled pace.
+A production-style email scheduler with a dashboard: schedule a campaign for a start time, and the system sends one email per recipient through Ethereal SMTP. It enforces hourly limits and a minimum delay between sends, survives restarts without losing or duplicating emails, and posts a Slack alert when a sender hits its hourly limit.
 
-- **Backend:** Node.js + TypeScript, Express 5, BullMQ (delayed jobs on Redis), MongoDB (Mongoose), Nodemailer → Ethereal SMTP
-- **Frontend:** React 19 + TypeScript, Vite, Tailwind CSS, React Router
+| Layer | Stack |
+|---|---|
+| Backend | Node.js 20+, **TypeScript**, **Express 5**, **BullMQ** on **Redis**, **PostgreSQL** (`pg`, plain SQL with migrations), **Elasticsearch 9**, Nodemailer → **Ethereal**, Bull Board |
+| Frontend | **React 19 + TypeScript**, Vite, **Tailwind CSS 4**, React Router, lucide icons, DOMPurify |
+| Auth and integrations | **Google OAuth 2.0** (authorization-code flow) plus email/password, JWT; **Slack OAuth v2** (incoming webhooks) |
 
 ```
 .
-├── backend/            Express API + BullMQ worker
+├── backend/
+│   ├── migrations/            SQL schema (applied automatically on start)
 │   ├── src/
-│   │   ├── server.ts         API process entry
-│   │   ├── worker.ts         Worker process entry
-│   │   ├── routes/           auth, emails, health
-│   │   ├── queue/            BullMQ queue + job helpers
-│   │   ├── worker/           job processor + startup reconcile
-│   │   ├── services/         mailer (Ethereal), per-user rate limiter
-│   │   ├── models/           User, Email (Mongoose)
-│   │   └── config/env.ts     validated environment variables
-│   └── scripts/              setup (env + Ethereal account), load-test
-├── frontend/           React dashboard
-└── docker-compose.yml  optional Redis + MongoDB
+│   │   ├── server.ts          API process entry
+│   │   ├── worker.ts          BullMQ worker process entry
+│   │   ├── app.ts             Express app (routes, Bull Board, serves the built frontend)
+│   │   ├── routes/            auth (incl. Google), emails, senders, integrations (Slack), health
+│   │   ├── repositories/      SQL for users, senders, emails, slack connections
+│   │   ├── services/          mailer, rateLimiter, search (Elasticsearch), slack, google, oauthState
+│   │   ├── queue/             BullMQ queue + job helpers
+│   │   ├── worker/            job processor + startup reconcile
+│   │   ├── admin/             Bull Board (live queue dashboard)
+│   │   └── config/env.ts      validated environment variables
+│   └── scripts/               setup, load-test, reindex
+├── frontend/src/
+│   ├── components/ui/         Button, IconButton, TextField, Avatar, Popover, Toast, EmptyState, Spinner
+│   ├── components/layout/     AppLayout, Sidebar, UserMenu, Logo
+│   ├── components/emails/     EmailRow, StatusPill, StarButton, MailboxToolbar
+│   ├── components/compose/    RecipientInput, RichTextEditor, SendLaterPopover, SenderSelect
+│   ├── components/integrations/SlackCard
+│   ├── pages/                 Login, AuthCallback, Mailbox (Scheduled/Sent), EmailDetail, Compose
+│   └── lib/                   api client, auth + stats context, types, hooks, formatting
+├── scripts/wsl-services.sh    keeps WSL services awake on Windows
+└── docker-compose.yml         optional Postgres + Redis + Elasticsearch
 ```
 
 ---
@@ -28,26 +42,33 @@ Schedule emails for a future time and have them sent automatically, reliably and
 
 | Tool | Version used | Notes |
 |---|---|---|
-| Node.js | 24 | npm 11 |
-| MongoDB | any recent | local install, Atlas, or `docker compose up -d` |
-| Redis | 6.2+ (tested on 8.0) | Windows: install inside WSL (Ubuntu) or use Docker |
+| Node.js | 24 (20+ works) | npm 11 |
+| PostgreSQL | 18 (14+ works) | any reachable instance |
+| Redis | 8.0 (6.2+ works) | needs AOF persistence and `noeviction` for BullMQ |
+| Elasticsearch | 9.6 | single node, security off for local dev. If it's unavailable, search falls back to Postgres. |
 
-**Redis on Windows (WSL):**
+**Option A, Docker:** `docker compose up -d` starts all three. Then set `DATABASE_URL=postgres://outbox:outbox@127.0.0.1:5432/outbox_scheduler`.
+
+**Option B, Windows with WSL (what I used for development):** in the Ubuntu terminal:
 
 ```bash
-# inside the Ubuntu terminal
-sudo apt-get update && sudo apt-get install -y redis-server
-# turn on disk persistence (AOF) so delayed jobs survive a Redis restart
+sudo apt-get update
+sudo apt-get install -y redis-server postgresql
+# Redis: write every change to disk, so delayed jobs survive a Redis restart
 redis-cli config set appendonly yes && redis-cli config rewrite
+# Postgres: an app user and database
+sudo -u postgres psql -c "CREATE ROLE outbox LOGIN PASSWORD 'choose-a-password'"
+sudo -u postgres createdb -O outbox outbox_scheduler
+# Elasticsearch 9: official apt repository (https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-elasticsearch-with-debian-package)
+# then in /etc/elasticsearch/elasticsearch.yml for local development:
+#   discovery.type: single-node, network.host: 127.0.0.1, xpack.security.enabled: false
 ```
 
-> WSL shuts the Ubuntu VM down when nothing is running in it, which stops Redis. `npm run redis:wsl` (or `npm run dev:wsl`) keeps it alive while you work.
-
-**Or with Docker:** `docker compose up -d` starts Redis (with AOF persistence) and MongoDB.
+> WSL shuts Ubuntu down when nothing is running in it. `npm run services:wsl` (or `npm run dev:wsl`) waits until Redis, Postgres and Elasticsearch answer, then keeps WSL awake while you work.
 
 ---
 
-## 2. Setup (environment variables and Ethereal Email)
+## 2. Setup: environment variables and Ethereal Email
 
 ```bash
 npm run setup
@@ -57,48 +78,71 @@ This installs all dependencies and runs `backend/scripts/setup.ts`, which:
 
 1. copies `backend/.env.example` → `backend/.env`
 2. generates a random `JWT_SECRET`
-3. **creates a free Ethereal test account** (via Nodemailer's `createTestAccount`) and writes `ETHEREAL_USER` / `ETHEREAL_PASS` into `.env`
+3. **creates three free Ethereal sender accounts** (Nodemailer's `createTestAccount`) and stores them in `ETHEREAL_SENDERS`
 
-It's safe to re-run: it only fills in values that are still empty.
+It's safe to re-run: it only fills in values that are still empty. Then set `DATABASE_URL` for your Postgres.
 
-**Ethereal** is a fake SMTP service: it accepts mail but never delivers it. Every sent email gets a **preview URL** (shown in the dashboard), and you can see the whole inbox by logging in at <https://ethereal.email/login> with the credentials from `backend/.env`.
-To set it up by hand instead, create an account at <https://ethereal.email/create> and paste the user/password into `.env`.
+**Ethereal** is a fake SMTP service: it accepts mail but never delivers it. Every sent email gets a **preview URL** (linked from the email's detail page). You can also log in at <https://ethereal.email/login> with any sender's address and password from `.env` to see its whole mailbox. To add senders by hand, create accounts at <https://ethereal.email/create> and append `user:pass` pairs to `ETHEREAL_SENDERS`.
+
+### Google sign-in (OAuth)
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), create a project. Under **APIs & Services → OAuth consent screen**, choose *External* and add your Google account as a **test user**.
+2. Go to **Credentials → Create credentials → OAuth client ID → Web application**. Add this **Authorised redirect URI**:
+   `http://localhost:5173/api/auth/google/callback` (deployed: `https://<your-app>/api/auth/google/callback`)
+3. Put the client ID and secret in `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` and restart the backend.
+
+### Slack alerts (OAuth)
+
+1. At <https://api.slack.com/apps>, **Create New App → From scratch**, and pick your workspace.
+2. Under **OAuth & Permissions**:
+   - add the **Redirect URL** `https://<your-app>/api/integrations/slack/callback` (Slack requires **https**, so use the deployed URL or a tunnel);
+   - add the bot scope **`incoming-webhook`**.
+3. Copy **Client ID** and **Client Secret** from *Basic Information* into `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET`.
 
 ### Environment variables (`backend/.env`)
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT` | `4000` | API port |
-| `CLIENT_ORIGIN` | `http://localhost:5173` | CORS allow-list (comma-separated) |
-| `MONGO_URI` | `mongodb://127.0.0.1:27017/outbox_scheduler` | MongoDB connection |
-| `REDIS_URL` | `redis://127.0.0.1:6379` | Redis connection (`rediss://` for TLS) |
-| `JWT_SECRET` / `JWT_EXPIRES_IN` | generated / `7d` | Login tokens |
+| `APP_URL` | `http://localhost:5173` | Where users open the app; OAuth flows redirect back here |
+| `API_PUBLIC_URL` | = `APP_URL` | Public API base for OAuth callback URLs (set only if the API is on a different domain) |
+| `CLIENT_ORIGIN` | = `APP_URL` | Extra CORS origins, comma-separated |
+| `DATABASE_URL` | `postgres://outbox:outbox@127.0.0.1:5432/outbox_scheduler` | PostgreSQL |
+| `REDIS_URL` | `redis://127.0.0.1:6379` | Redis (`rediss://` for TLS) |
+| `ELASTICSEARCH_URL` / `ELASTICSEARCH_API_KEY` / `ELASTICSEARCH_INDEX` | `http://127.0.0.1:9200` / – / `emails` | Search. Empty URL turns it off. |
+| `JWT_SECRET` / `JWT_EXPIRES_IN` | generated / `7d` | Session tokens |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | – | Google sign-in |
+| `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` | – | Slack connect |
 | `SMTP_HOST` / `SMTP_PORT` | `smtp.ethereal.email` / `587` | SMTP server |
-| `ETHEREAL_USER` / `ETHEREAL_PASS` | generated | SMTP credentials |
-| `WORKER_CONCURRENCY` | `5` | Emails one worker process sends in parallel |
-| `MIN_DELAY_BETWEEN_EMAILS_MS` | `1000` | Pause each worker slot takes after a send |
-| `GLOBAL_RATE_LIMIT_MAX` / `GLOBAL_RATE_LIMIT_DURATION_MS` | `20` / `60000` | Max sends per window across **all** workers |
-| `MAX_EMAILS_PER_HOUR_PER_USER` | `100` | Per-user hourly cap; extra emails move to the next hour |
-| `SEND_ATTEMPTS` | `3` | Retries with exponential back-off (5 s, 10 s, …) |
+| `ETHEREAL_SENDERS` | generated (3) | Sender accounts, `user:pass,user:pass` |
+| `WORKER_CONCURRENCY` | `5` | Jobs one worker process handles in parallel |
+| `MIN_DELAY_BETWEEN_EMAILS_MS` | `2000` | **Minimum 2 seconds between two sends from the same sender** (shared by all workers) |
+| `MAX_EMAILS_PER_HOUR_PER_SENDER` | `100` | Hourly cap per sender; extra emails move to the next hour |
+| `SEND_ATTEMPTS` | `3` | Tries per email, exponential back-off (5 s, 10 s) |
+| `BULL_BOARD_USER` / `BULL_BOARD_PASS` | – | Password-protect `/admin/queues` (recommended when deployed) |
 
-The frontend needs no `.env` in development (Vite proxies `/api` to `localhost:4000`). See `frontend/.env.example` for hosting it separately.
+The frontend needs no `.env` in development: Vite proxies `/api` and `/admin` to `localhost:4000`. Set `VITE_API_URL` only when hosting the frontend separately.
 
 ---
 
 ## 3. Running the backend
 
-The backend is **two processes**: the **API** (Express) and the **worker** (BullMQ). They share MongoDB and Redis but can be started, stopped and scaled independently.
+The backend is **two processes**, the **API** (Express) and the **worker** (BullMQ). They share Postgres and Redis and can be started, stopped and scaled independently. Both apply pending migrations on start (guarded by a Postgres advisory lock).
 
 ```bash
 cd backend
 npm run dev          # API + worker together, auto-reload on change
-# or separately, in two terminals:
+# or separately:
 npm run dev:api      # http://localhost:4000
 npm run dev:worker
 ```
 
-`npm start` / `start:api` / `start:worker` are the same without file watching.
-Health check: `GET http://localhost:4000/api/health` → `{"ok":true,"mongo":"up","redis":"up"}`.
+`npm start` / `start:api` / `start:worker` are the same without file watching. Other scripts:
+- `npm run reindex` rebuilds the Elasticsearch index from Postgres.
+- `npm run load-test` is described in the demo section.
+
+Health check: `GET /api/health` → `{"ok":true,"postgres":"up","redis":"up","elasticsearch":"up"}`.
+**Live queue dashboard (Bull Board):** <http://localhost:5173/admin/queues> (also linked from the sidebar).
 
 ## 4. Running the frontend
 
@@ -107,59 +151,107 @@ cd frontend
 npm run dev          # http://localhost:5173
 ```
 
-**Everything at once** from the project root: `npm run dev` (backend + frontend), or `npm run dev:wsl` (also keeps WSL Redis alive).
+**Everything at once** from the project root: `npm run dev` (backend + frontend), or on Windows `npm run dev:wsl` (also keeps the WSL services awake).
+
+**Production build:** `npm run build` then `npm start` at the root. The API then also serves the built React app, so one process tree and one URL serve everything.
 
 ---
 
 ## 5. Architecture overview
 
 ```
- ┌────────────┐  REST/JSON   ┌──────────────┐   insert rows   ┌──────────┐
- │  React UI  │ ───────────▶ │  Express API │ ──────────────▶ │ MongoDB  │  source of truth:
- │ (Vite)     │ ◀─────────── │              │                 │ emails,  │  what to send and
- └────────────┘   polling    └──────┬───────┘                 │ users    │  what happened
-                                    │ add delayed job          └────▲─────┘
-                                    ▼ (jobId = email id)             │ claim / mark sent
-                              ┌───────────┐   job due   ┌────────────┴──┐   SMTP   ┌──────────┐
-                              │   Redis   │ ──────────▶ │ BullMQ worker │ ───────▶ │ Ethereal │
-                              │  (BullMQ) │ ◀────────── │ (N slots)     │          └──────────┘
-                              └───────────┘  rate-limit └───────────────┘
-                                             counters
+ ┌───────────┐ REST/JSON ┌─────────────┐ 1. insert campaign + emails ┌────────────┐
+ │ React UI  │ ────────▶ │ Express API │ ───────────────────────────▶ │ PostgreSQL │ source of truth
+ └───────────┘ ◀──────── │             │ 3. index for search  ┌─────▶ └─────▲──────┘
+   polling 4 s           └──────┬──────┘ ────────────────────┐│             │ claim / mark sent
+                                │ 2. delayed job per email   ▼│             │
+                                ▼   jobId = email-<id>  ┌───────────────┐   │
+                          ┌──────────┐   job due        │ Elasticsearch │   │
+                          │  Redis   │ ───────────────▶ └───────────────┘   │
+                          │ (BullMQ, │ ┌──────────────────────────────────┴─┐ SMTP ┌──────────┐
+                          │ counters)│◀│ Worker: limits → pacing → claim →  │────▶ │ Ethereal │
+                          └──────────┘ │ send → mark sent / retry / defer   │      └──────────┘
+                                       └──────────────┬─────────────────────┘
+                                                      │ hourly limit hit
+                                                      ▼
+                                                  Slack webhook
 ```
 
-### How scheduling works
+### How scheduling works (no cron)
 
-1. `POST /api/emails` validates the request and **saves one `Email` document per recipient** in MongoDB with `status: "scheduled"` and its `scheduledAt` time (an optional *gap between recipients* staggers them).
-2. For each email it adds a **BullMQ delayed job**: `delay = scheduledAt − now`, and `jobId = "email-<mongoId>"`. No cron and no polling of the database: Redis holds the job in a sorted set keyed by due time, and BullMQ moves it to "waiting" when it's due.
-3. The **worker** picks up the due job and:
-   - loads the email and skips it if it's already `sent` or `cancelled` (idempotent);
-   - checks the **per-user hourly limit** (see below);
-   - **atomically claims** it (`scheduled → sending` with a conditional update), so a cancel or a second worker can't race it;
-   - sends it through Ethereal and stores `status: "sent"`, `sentAt`, `messageId` and the **preview URL**;
-   - on an SMTP error, BullMQ retries with exponential back-off; after the last attempt the email is marked `failed` (you can **Retry** it from the dashboard).
-4. The dashboard polls every 3 seconds, so emails move from *Scheduled* to *Sent* on their own.
+1. `POST /api/emails` validates the request and, **in one transaction**, stores a `campaigns` row (subject, HTML body, sender, start time, delay, hourly limit) and **one `emails` row per recipient**. Recipient *i* is scheduled at `startAt + i × delaySeconds` ("Delay between 2 emails").
+2. It then adds one **BullMQ delayed job** per email: `delay = scheduledAt − now`, `jobId = "email-<uuid>"`. Redis keeps delayed jobs in a sorted set by due time, and BullMQ promotes them when due. There is no cron and no database polling.
+3. The emails are indexed in **Elasticsearch** for search.
+4. When a job is due, the **worker**:
+   1. loads the email and **skips it unless it's still `scheduled`/`sending`** (idempotency);
+   2. checks the **hourly limits** (per sender, and per campaign if set). If one is full, the job is **moved to the next hour window** with `job.moveToDelayed()` + `DelayedError`. It is never dropped and never counted as failed, and the user gets a **Slack alert**;
+   3. waits for this **sender's next free send slot** (minimum delay between sends);
+   4. **atomically claims** the email: `UPDATE emails SET status='sending' … WHERE id=$1 AND status IN ('scheduled','sending') RETURNING …`. A cancelled or already-sent email can never be claimed;
+   5. sends it through that sender's Ethereal SMTP account, stores `sent`, `sent_at`, `message_id` and the **preview URL**, and updates the search index;
+   6. on an SMTP error, BullMQ retries with exponential back-off; after the last attempt the email becomes `failed` (it can be retried from its detail page).
 
 ### How persistence on restart is handled
 
-- **Jobs live in Redis, not in process memory.** Stopping the API or the worker loses nothing: the delayed jobs stay in Redis and the worker picks them up as soon as it starts again. Emails that became due while the server was down are sent straight after startup.
-- **Redis itself is durable**: it runs with AOF persistence (`appendonly yes`), so even a Redis restart keeps the jobs.
-- **Startup reconcile (safety net):** when the worker starts, it scans MongoDB for emails still `scheduled`/`sending` and checks each has a live BullMQ job. Any that are missing (for example, Redis was wiped, or the API crashed between saving the row and queueing the job) are re-queued. Because the `jobId` is derived from the email id, this **can never create duplicates**.
-- **Graceful shutdown:** on Ctrl+C the worker calls `worker.close()`, which lets in-flight sends finish before exiting. If the process is killed hard mid-send, BullMQ's stalled-job detection hands the job to the next worker.
+- **Jobs live in Redis, not in process memory.** Stopping the API or worker loses nothing; delayed jobs wait in Redis. Emails that fall due while the worker is down are sent right after it starts again. Redis runs with **AOF persistence**, so a Redis restart keeps them too.
+- **Startup reconcile (safety net):** when the worker starts, it walks every `scheduled`/`sending` email in Postgres and checks that a live BullMQ job exists. Missing ones are re-queued (for example, Redis lost data, or the API crashed between the insert and the enqueue). The deterministic `jobId` means this **can't create duplicates**, and the atomic claim means an email can't be sent twice.
+- **No restart from scratch:** sent emails are `sent` in Postgres, so nothing is re-sent after a restart. Emails moved to a later hour keep their `deferred_until`.
+- **Graceful shutdown:** on SIGINT/SIGTERM the worker calls `worker.close()`, letting in-flight sends finish. If a process is killed mid-send, BullMQ's stalled-job check hands the job to another worker.
 
-*Verified during development:* scheduled 3 emails 40 s ahead, stopped the backend, **deleted one of the jobs from Redis by hand**, waited until all 3 were overdue, then started it again. The worker logged `reconcile: 3 pending email(s) checked, 1 re-queued`, and all 3 were sent exactly once.
+*Verified:*
+1. I scheduled 3 emails 40 s ahead and **killed the backend**.
+2. I **deleted one of the jobs from Redis by hand** and waited until all 3 were overdue.
+3. I started it again. The worker logged `reconcile: 5 pending email(s) checked, 1 re-queued`, and all 3 were sent **exactly once** (`attempts = 1`), still 2 s apart.
 
 ### How rate limiting and concurrency are implemented
 
-Three layers, all configurable through `.env`:
-
-| Layer | Mechanism | Scope |
+| Control | How | Scope |
 |---|---|---|
-| **Concurrency** | BullMQ `Worker({ concurrency: WORKER_CONCURRENCY })`: that many jobs processed in parallel per worker process. Nodemailer uses a pooled SMTP connection of the same size. | per worker process |
-| **Global throughput** | BullMQ's built-in `limiter: { max, duration }`. The counter is in Redis, so it caps the **whole queue** even if you run several worker processes. When the limit is hit, workers stop fetching jobs until the window resets; jobs just wait. | all workers |
-| **Per-user hourly cap** | A fixed-window counter per user in Redis (`ratelimit:user:<id>:<hourStart>`), incremented by an **atomic Lua script** (INCR + EXPIRE + roll-back if over the limit), so concurrent workers can't overshoot. When a user is over the limit, the job is **moved back to delayed** until the next hour (plus up to 60 s of jitter) with `job.moveToDelayed()` + `DelayedError`. It is **not dropped and not counted as a failure**, and the dashboard shows a *rate-limited* tag. | per user |
-| **Pacing** | `MIN_DELAY_BETWEEN_EMAILS_MS`: each worker slot pauses after a send, smoothing bursts. | per slot |
+| **Worker concurrency** | `new Worker(…, { concurrency: WORKER_CONCURRENCY })`, plus one pooled SMTP connection per sender. Parallel jobs are safe because each email is claimed with an atomic SQL update and every counter is in Redis. | per worker process |
+| **Delay between sends** | `MIN_DELAY_BETWEEN_EMAILS_MS` (default **2 s**). Before sending, a worker reserves the sender's next free time slot with an atomic Redis Lua script that uses Redis' own clock, and waits until then. So two sends from the same sender start at least 2 s apart, **even across several workers and machines**. Different senders send in parallel. | per sender, global |
+| **Emails per hour, per sender** | `MAX_EMAILS_PER_HOUR_PER_SENDER`, a fixed-window counter in Redis keyed by `sender + hour window` | per sender, global |
+| **Emails per hour, per campaign** | the compose form's **Hourly Limit**, a counter keyed by `campaign + hour window` | per campaign |
+| **Compose "Delay between 2 emails"** | spaces recipients' `scheduledAt` times | per campaign |
 
-*Verified:* the load test (30 emails at once, limit 20/min) sent the first batch, **paused about 40 s** until the window reset, then sent the rest. With `MAX_EMAILS_PER_HOUR_PER_USER=2`, 4 emails gave 2 sent and 2 deferred to the start of the next hour.
+**Atomic check-and-count:** both hourly counters are checked and incremented by a single Lua script ("if every counter is below its limit, increment them all"). Concurrent workers therefore can't overshoot, and a send blocked by one limit doesn't use up the other.
+
+**When an hourly limit is reached:**
+- The email is **re-delayed to the start of the next hour window**, plus a 0–60 s offset taken from its original position in the hour. That **keeps the original order** and avoids a thundering herd at hh:00:00.
+- `deferred_until` is saved, so the dashboard shows the new time with a "limit" tag.
+- A Slack message is posted to the user's channel.
+
+**Behaviour under load (1000+ emails at the same moment):**
+- The API inserts them with one `INSERT … SELECT unnest(...)` and queues them with `addBulk` in chunks of 500, so scheduling 1000 takes well under a second.
+- When due, the worker sends them one sender slot every 2 s (about 30/min per sender) until the sender's hourly cap.
+- Every email above the cap is moved, in order, to the next window, and so on each hour. Nothing is dropped, and memory use stays flat because waiting emails are Redis entries, not in-process timers.
+
+*Verified:*
+- A campaign with **Hourly Limit = 2** and 4 recipients sent 2 and moved the other two (the *last* two, so order was kept) to `09:00:05` in the next window.
+- 4 emails from one sender at the same moment **started 2000 / 2005 / 2010 ms apart**.
+- The *finish* times vary by 0.5–3 s, which is Ethereal's SMTP latency.
+
+### Search (Elasticsearch)
+
+Every email is indexed (recipient, subject, plain-text body, sender, status, user). The search box sends `q`:
+- Elasticsearch runs a typo-tolerant `multi_match` with `fuzziness: AUTO`, plus a prefix match. Email addresses use the `simple` analyzer, so `olive`, `oliv` and `example` all find `olive@example.com`.
+- Searches are always filtered to the current user.
+- Elasticsearch returns the matching ids, and **Postgres** then applies the tab, the filter, the sort order and the pagination. Postgres stays the source of truth, so a slightly stale index can't show a wrong status.
+- If Elasticsearch is down, search falls back to a Postgres `ILIKE` query, and the UI says which one answered.
+- A new index is backfilled from Postgres automatically, or with `npm run reindex`.
+
+### Slack notification on rate-limit hit
+
+- "Connect Slack" in the sidebar runs Slack's real **OAuth v2** flow (`incoming-webhook` scope). The user picks a channel, and the backend stores the webhook **per user**.
+- The OAuth `state` is random, single-use and stored in Redis for 10 minutes, which protects against CSRF.
+- When a send hits an hourly limit, the worker posts to that webhook **at that moment**. A Redis `SET NX` marker keeps it to **one message per user, limit and hour**, so 1000 deferred emails produce one alert, not 1000.
+- **No Slack connected:** nothing is sent and nothing crashes.
+- **Connect later:** the worker reads the connection from Postgres on every hit, so alerts start immediately, without a redeploy.
+- **Slack app removed:** if Slack answers `no_service` / `invalid_token`, the connection is deleted.
+- **Disconnect:** removes the connection and revokes the token.
+- "Send test" posts a test message.
+
+### Live BullMQ dashboard
+
+[Bull Board](https://github.com/felixmosh/bull-board) is mounted at **`/admin/queues`**. It shows delayed, waiting, active, completed and failed jobs in real time, with each job's data, attempts and errors. It is optionally protected with HTTP Basic auth (`BULL_BOARD_USER` / `BULL_BOARD_PASS`).
 
 ---
 
@@ -168,66 +260,102 @@ Three layers, all configurable through `.env`:
 ### Backend
 | Requirement | Implementation |
 |---|---|
-| **Scheduler** | BullMQ delayed jobs (`queue/emailQueue.ts`), one job per recipient, deterministic job ids, retries with exponential back-off |
-| **Persistence** | MongoDB as source of truth, Redis AOF, startup reconcile (`worker/reconcile.ts`), graceful shutdown, stalled-job recovery |
-| **Rate limiting** | Global BullMQ limiter + per-user hourly Redis counter with deferral (`services/rateLimiter.ts`) + per-slot pacing |
-| **Concurrency** | Configurable worker concurrency, pooled SMTP, atomic claim to prevent double sends (`worker/processor.ts`) |
-| Auth | Register/login with bcrypt-hashed passwords and JWT; all email routes scoped to the logged-in user |
-| Validation | Zod schemas for env vars and every request body; clear 400 errors per field |
-| Extras | Cancel a scheduled email, retry a failed one, health endpoint, stats endpoint, load-test script |
+| **Scheduler** | BullMQ delayed jobs, one per recipient, deterministic job ids, retries with exponential back-off (`queue/emailQueue.ts`, `worker/processor.ts`) |
+| **Persistence** | PostgreSQL as source of truth (`migrations/001_init.sql`), Redis AOF, startup reconcile (`worker/reconcile.ts`), graceful shutdown, stalled-job recovery |
+| **Rate limiting** | Per-sender and per-campaign hourly Redis counters with an atomic Lua script, deferral to the next window in order (`services/rateLimiter.ts`) |
+| **Delay between sends** | Per-sender send-slot reservation in Redis (`reserveSendSlot`) |
+| **Concurrency** | Configurable worker concurrency; atomic `UPDATE … RETURNING` claim prevents double sends |
+| **Multiple senders** | `ETHEREAL_SENDERS`, a `senders` table synced on startup, one SMTP pool per sender, "From" picker |
+| **Idempotency** | Unique job id per email + status-guarded claim + skip if not pending |
+| **Search** | Elasticsearch index with a Postgres fallback (`services/search.ts`) |
+| **Queue dashboard** | Bull Board at `/admin/queues` (`admin/bullBoard.ts`) |
+| **Slack alerts** | OAuth v2 connect/disconnect, per-user webhook, one alert per limit per hour (`services/slack.ts`, `routes/integrations.ts`) |
+| **Auth** | Google OAuth 2.0 authorization-code flow with CSRF state, plus email/password (bcrypt); JWT; every query scoped to the user |
+| **Validation** | Zod for env vars and every request; per-field 400 errors |
 
-### Frontend
+### Frontend (follows the Figma)
 | Requirement | Implementation |
 |---|---|
-| **Login** | Log in / sign up page; token kept in `localStorage`; auto-logout on expiry |
-| **Dashboard** | Summary cards (scheduled, sent, failed, *sent this hour / limit*); refreshes every 3 s |
-| **Tables** | Tabs for **Scheduled**, **Sent**, Failed and Cancelled; search, pagination, relative times ("in 5m"), Ethereal preview links, row click opens a detail view |
-| **Compose** | Multiple recipients (typed or **CSV upload**), subject, message, *send now* or date-time picker, optional gap between recipients |
+| **Login** | Card with **Login with Google**, "or sign up through email", Email ID / Password, green Login; create-account toggle |
+| **Header / user** | Sidebar user card with **avatar, name and email**; dropdown with **Logout** |
+| **Dashboard** | Sidebar with **Compose**, **Scheduled** and **Sent** (with counts), Slack card, queue dashboard link |
+| **Scheduled / Sent lists** | Inbox-style rows: *To*, status pill (orange time pill, grey *Sent*, red *Failed*, "limit" tag when moved), **bold subject** - preview, star. Search (Elasticsearch), filter, refresh, pagination, **loading and empty states**, auto-refresh every 4 s |
+| **Email detail** | Back arrow + subject, star, cancel / retry, sender avatar and address, "to …" with delivery details, status note, link to the received message in Ethereal, sanitised HTML body |
+| **Compose** | **From** (sender) picker with usage this hour; **To** chips (type, paste, "+N"); **Upload List** (CSV/TXT, shows the number of addresses detected); Subject; **Delay between 2 emails**; **Hourly Limit**; rich text editor with the design's toolbar; **Send Later** popover (date-time picker plus *Tomorrow* presets) |
+| **Code quality** | Reusable UI components, typed API responses (`lib/types.ts`), shared hooks, toasts for errors and successes |
 
 ### API reference
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/api/auth/register` | `{ name, email, password }` → `{ token, user }` |
-| `POST` | `/api/auth/login` | `{ email, password }` → `{ token, user }` |
+| `GET` | `/api/auth/config` | Which of Google / Slack are configured |
+| `POST` | `/api/auth/register` · `/api/auth/login` | Email/password → `{ token, user }` |
+| `GET` | `/api/auth/google` → `/api/auth/google/callback` | Google OAuth; ends at `/auth/callback#token=…` |
 | `GET` | `/api/auth/me` | Current user |
-| `POST` | `/api/emails` | `{ recipients[], subject, body, scheduledAt?, intervalSeconds? }`; omitting `scheduledAt` means send now |
-| `GET` | `/api/emails?status=scheduled,sending&q=&page=&pageSize=` | List (paginated) |
-| `GET` | `/api/emails/stats` | Counts per status, hourly quota, queue counts |
-| `GET` | `/api/emails/:id` | One email |
-| `POST` | `/api/emails/:id/cancel` | Cancel while still scheduled |
-| `POST` | `/api/emails/:id/retry` | Re-queue a failed email |
-| `GET` | `/api/health` | MongoDB and Redis status |
-
-All `/api/emails` routes need `Authorization: Bearer <token>`.
+| `GET` | `/api/senders` | Sender accounts + usage this hour |
+| `POST` | `/api/emails` | `{ senderId, recipients[], subject, bodyHtml, startAt?, delaySeconds?, hourlyLimit? }` |
+| `GET` | `/api/emails?tab=scheduled\|sent&q=&status=&starred=&page=&pageSize=` | List / search |
+| `GET` | `/api/emails/stats` | Counts per status, sender usage, queue counts |
+| `GET` · `PATCH` | `/api/emails/:id` | Detail · `{ starred }` |
+| `POST` | `/api/emails/:id/cancel` · `/api/emails/:id/retry` | Cancel while scheduled · retry a failed email |
+| `GET` · `DELETE` | `/api/integrations/slack` | Slack status · disconnect |
+| `POST` | `/api/integrations/slack/connect` · `/test` | Get the Slack authorize URL · send a test message |
+| `GET` | `/api/health` | Postgres, Redis, Elasticsearch status |
+| – | `/admin/queues` | Bull Board |
 
 ---
 
 ## 7. Demo walkthrough
 
-1. **Create scheduled emails:** log in → *Compose* → add a few recipients, pick a time 1–2 minutes ahead → *Schedule*. They appear under **Scheduled** with a countdown.
-2. **Dashboard:** when the time comes they move to **Sent**; click *View ↗* to open the email in Ethereal.
-3. **Restart scenario:** schedule emails 1–2 minutes ahead → stop the backend (Ctrl+C) → wait until they're overdue → start it again (`npm run dev`). The worker logs the reconcile and sends them straight away.
-4. **Rate limiting under load (bonus):**
+1. **Log in with Google**: the sidebar shows your avatar, name and email.
+2. **Compose:**
+   - pick a sender;
+   - upload a CSV (the number of addresses detected is shown);
+   - set *Delay between 2 emails* = 5 and *Hourly Limit* = 3;
+   - write the message, click the clock icon, pick a time 1–2 minutes ahead, then **Send Later**.
+3. **Dashboard:** the emails appear under **Scheduled** with orange time pills. When due they move to **Sent**. Open one and click *open the received message* to see it in Ethereal. Open **Queue dashboard** to see the delayed and completed jobs live.
+4. **Restart:** schedule emails 1–2 minutes ahead → stop the backend (Ctrl+C) → wait until they're overdue → start it again. The worker logs `reconcile: … checked` and sends them right away, each exactly once.
+5. **Rate limit + Slack (bonus):** with Slack connected, run
    ```bash
-   npm run load-test -- 60        # 60 emails to send now
-   npm run load-test -- 60 30     # ...or 30 seconds from now
+   npm run load-test -- 20 0 5     # 20 emails now, campaign hourly limit 5
    ```
-   The terminal prints progress every 3 s and the worker logs each send. With the defaults you'll see bursts of 5 (concurrency) capped at 20 per minute (global limit). Log in as `loadtest@example.com` / `loadtest123` to watch it in the dashboard. Lower `MAX_EMAILS_PER_HOUR_PER_USER` to see emails get the *rate-limited* tag and move to the next hour.
+   - The worker sends 5, two seconds apart, and moves the other 15 to the next hour (they show a "limit" tag).
+   - **One** Slack message arrives at the moment the limit is hit.
+   - Log in as `loadtest@example.com` / `loadtest123` to see it in the dashboard.
 
 ---
 
-## 8. Assumptions, shortcuts and trade-offs
+## 8. Hosting
 
-- **One email per recipient.** A batch to 50 people becomes 50 independent emails/jobs, so each has its own status, retry and preview link.
-- **Sender address.** Ethereal only accepts its own account as the sender, so every email is sent *from* the Ethereal address with the user's name as the display name and their email as **Reply-To**. With a real provider (SES, SendGrid) you'd verify per-user sender domains.
-- **At-least-once delivery.** If the worker crashes *after* the SMTP server accepted the email but *before* MongoDB was updated, the retry can send it again. Avoiding this completely needs provider-side idempotency keys; in practice the window is a few milliseconds.
-- **Overdue emails are sent immediately** after downtime, not dropped. A real product might want an "expire if more than X late" option.
-- **Per-user limit is a fixed hourly window** (simple, cheap, easy to explain). A sliding window or token bucket would be smoother at the window edges. A send attempt that later fails still counts towards the hour.
-- **Rate-limit values come from `.env`** (one global config) rather than per-user settings stored in the database.
-- **Simple email + password auth with JWT** in `localStorage` instead of OAuth/Google sign-in or httpOnly cookies. Fine for a demo, but I'd use httpOnly cookies and refresh tokens in production.
-- **Polling, not WebSockets**, for live dashboard updates (every 3 s). Simpler and enough at this scale.
-- **Plain-text bodies only**; no HTML editor, attachments or templates.
-- **MongoDB** was chosen for zero-setup local development; the data model is simple enough that Postgres would work equally well.
-- **No automated test suite**; the behaviour was verified with end-to-end scripts (auth, validation, scheduling, cancel, restart with a deleted job, load and per-user limit) whose results are described above.
-- `docker-compose.yml` is provided for convenience, but development and testing were done with a local MongoDB and Redis in WSL.
+One web service runs `npm run build` and then `npm start`. That serves the API, the worker and the website together, so there's one URL. It needs:
+- a Postgres URL;
+- a Redis URL (noeviction);
+- optionally an Elasticsearch URL + API key;
+- the same environment variables as above, with `APP_URL` set to the public URL.
+
+Remember to add `<APP_URL>/api/auth/google/callback` in Google and `<APP_URL>/api/integrations/slack/callback` in Slack.
+
+> Some free hosts block outbound SMTP (Render's free web services block ports 25/465/587, for example). Ethereal needs port 587, so pick a host that allows it.
+
+---
+
+## 9. Assumptions, shortcuts and trade-offs
+
+- **One email per recipient.** A campaign to 500 people becomes 500 independent emails and jobs, each with its own status, retries and preview link.
+- **Sender accounts come from configuration** (`ETHEREAL_SENDERS`) and are shared by all users. In a real product each tenant would connect their own sending domains or mailboxes. The user's name is used as the display name and their email as **Reply-To**.
+- **At-least-once delivery.** If a worker dies *after* the SMTP server accepted a message but *before* Postgres was updated, the retry can send it again. Exactly-once would need provider-side idempotency keys; the window is a few milliseconds.
+- **Fixed hourly windows** (clock hours), so they're simple and cheap. A sliding window or token bucket would be smoother at window edges. A send attempt that later fails still counts towards the hour. Window boundaries use each worker's clock; the pacing slots use Redis' clock.
+- **Pacing holds a worker slot while it waits** (at most `concurrency × delay`). That's simple and correct, but with one busy sender, other senders' emails can wait a few seconds for a free slot.
+- **Overdue emails are sent immediately** after downtime, not dropped. A real product may want an "expire if more than X late" option.
+- **Attachments are not supported.** The paperclip from the design is shown but disabled; the brief doesn't require attachments.
+- **The rich text editor uses the browser's built-in editing commands** (`contentEditable` / `execCommand`). They're deprecated but supported everywhere, and they keep the bundle dependency-free. The HTML is sanitised with DOMPurify before being shown.
+- **JWT in `localStorage`** rather than httpOnly cookies. That's fine for a demo; production should use httpOnly cookies and refresh tokens. The Google flow passes the token in the URL fragment, which browsers never send to servers.
+- **Polling (every 4 s), not WebSockets**, for live updates: simple, and enough at this scale.
+- **Elasticsearch is best-effort.** Indexing failures are logged, and search falls back to Postgres. Postgres remains the source of truth.
+- **Plain SQL with a small migration runner** instead of an ORM. The queries that matter (bulk insert with `unnest`, the atomic claim) are explicit and easy to review.
+- **No automated unit-test suite.** Behaviour was verified with end-to-end scripts against the running system:
+  - 50 API checks: auth, validation, ownership, scheduling, delay, cancel, star, search, hourly limit with deferral, stats, Slack endpoints, Bull Board, SPA fallback;
+  - the pacing test;
+  - the restart-with-a-deleted-job test;
+  - a Slack test against a mock webhook: one alert per window, test message, revoked webhook, disconnect.
+- `docker-compose.yml` is provided for convenience. Development used Postgres, Redis and Elasticsearch in WSL.

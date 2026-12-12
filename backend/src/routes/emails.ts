@@ -1,185 +1,219 @@
-import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
-import { isValidObjectId, Types, type SortOrder } from 'mongoose';
 import { z } from 'zod';
 import { currentUser, requireAuth } from '../middleware/auth.js';
 import { HttpError } from '../middleware/errors.js';
-import { EMAIL_STATUSES, Email, type EmailStatus } from '../models/Email.js';
+import {
+  cancelEmail,
+  countByStatus,
+  createCampaign,
+  EMAIL_STATUSES,
+  getEmailForUser,
+  listEmails,
+  retryEmail,
+  setStarred,
+  type EmailStatus,
+} from '../repositories/emails.js';
+import { getActiveSender, listActiveSenders } from '../repositories/senders.js';
 import { emailQueue, enqueueEmail, enqueueEmails, removeEmailJob } from '../queue/emailQueue.js';
-import { getUserQuotaUsage } from '../services/rateLimiter.js';
+import { getSenderUsage } from '../services/rateLimiter.js';
+import { indexEmails, searchEmailIds, updateIndexedEmail } from '../services/search.js';
+import { htmlToText } from '../lib/html.js';
 
 export const emailsRouter = Router();
 emailsRouter.use(requireAuth);
 
-const MAX_RECIPIENTS = 1000;
+export const MAX_RECIPIENTS = 5000;
 const YEAR_MS = 365 * 24 * 3600 * 1000;
 
 const createSchema = z.object({
+  senderId: z.uuid('Choose a sender'),
   recipients: z
     .array(z.email('Invalid email address'))
     .min(1, 'Add at least one recipient')
-    .max(MAX_RECIPIENTS, `At most ${MAX_RECIPIENTS} recipients per batch`),
+    .max(MAX_RECIPIENTS, `At most ${MAX_RECIPIENTS} recipients per campaign`),
   subject: z.string().trim().min(1, 'Subject is required').max(200),
-  body: z.string().trim().min(1, 'Body is required').max(20_000),
-  // ISO timestamp; omitted or null = send now.
-  scheduledAt: z.string().nullish(),
-  // Optional gap between consecutive recipients in this batch (seconds).
-  intervalSeconds: z.coerce.number().int().min(0).max(86_400).default(0),
+  bodyHtml: z.string().max(100_000),
+  // ISO timestamp for the first email; omitted/null = start now.
+  startAt: z.string().nullish(),
+  // Gap between consecutive recipients (seconds).
+  delaySeconds: z.coerce.number().int().min(0).max(86_400).default(0),
+  // Optional per-campaign cap on emails per hour (on top of the per-sender limit).
+  hourlyLimit: z.coerce.number().int().min(1).max(100_000).nullish(),
 });
 
-function parseScheduledAt(raw: string | null | undefined): Date {
+function parseStartAt(raw: string | null | undefined): Date {
   if (!raw) return new Date();
   const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) throw new HttpError(400, 'scheduledAt is not a valid date');
-  if (d.getTime() < Date.now() - 60_000) throw new HttpError(400, 'scheduledAt is in the past');
-  if (d.getTime() > Date.now() + YEAR_MS) throw new HttpError(400, 'scheduledAt is more than a year away');
+  if (Number.isNaN(d.getTime())) throw new HttpError(400, 'Start time is not a valid date');
+  if (d.getTime() < Date.now() - 60_000) throw new HttpError(400, 'Start time is in the past');
+  if (d.getTime() > Date.now() + YEAR_MS) throw new HttpError(400, 'Start time is more than a year away');
   return d;
 }
 
-/** Schedule one email per recipient. */
+/** Schedule a campaign: one email per recipient. */
 emailsRouter.post('/', async (req, res) => {
   const user = currentUser(req);
   const input = createSchema.parse(req.body);
-  const start = parseScheduledAt(input.scheduledAt);
-  const recipients = [...new Set(input.recipients.map((r) => r.trim().toLowerCase()))];
-  const batchId = randomUUID();
+  const bodyText = htmlToText(input.bodyHtml);
+  if (!bodyText) throw new HttpError(400, 'Validation failed', [{ field: 'bodyHtml', message: 'Body is required' }]);
 
-  // 1) Persist first: MongoDB is the source of truth.
-  const emails = await Email.insertMany(
-    recipients.map((to, i) => ({
+  const sender = await getActiveSender(input.senderId);
+  if (!sender) throw new HttpError(400, 'That sender is not available');
+
+  const startAt = parseStartAt(input.startAt);
+  const recipients = [...new Set(input.recipients.map((r) => r.trim().toLowerCase()))];
+
+  // 1) Persist first: Postgres is the source of truth.
+  const { campaignId, emails } = await createCampaign({
+    userId: user.id,
+    senderId: sender.id,
+    subject: input.subject,
+    bodyHtml: input.bodyHtml,
+    bodyText,
+    startAt,
+    delaySeconds: input.delaySeconds,
+    hourlyLimit: input.hourlyLimit ?? null,
+    recipients,
+  });
+
+  // 2) Then create the delayed BullMQ jobs. If this crashes, the worker's startup
+  //    reconcile finds these 'scheduled' rows and queues them.
+  await enqueueEmails(emails);
+
+  // 3) Make them searchable (best effort).
+  await indexEmails(
+    emails.map((e) => ({
+      id: e.id,
       userId: user.id,
-      batchId,
-      to,
+      to: e.to,
       subject: input.subject,
-      body: input.body,
-      scheduledAt: new Date(start.getTime() + i * input.intervalSeconds * 1000),
+      body: bodyText,
+      senderEmail: sender.email,
+      status: 'scheduled' as const,
+      scheduledAt: e.scheduledAt,
+      sentAt: null,
     })),
   );
 
-  // 2) Then create the delayed BullMQ jobs. If this step crashes, the worker's
-  //    startup reconcile finds these 'scheduled' rows and queues them.
-  await enqueueEmails(emails);
-
   res.status(201).json({
-    batchId,
+    campaignId,
     count: emails.length,
     firstSendAt: emails[0]?.scheduledAt,
     lastSendAt: emails[emails.length - 1]?.scheduledAt,
   });
 });
 
+const TABS = {
+  scheduled: { statuses: ['scheduled', 'sending'] as EmailStatus[], order: 'due_asc' as const },
+  sent: { statuses: ['sent', 'failed'] as EmailStatus[], order: 'sent_desc' as const },
+  cancelled: { statuses: ['cancelled'] as EmailStatus[], order: 'sent_desc' as const },
+};
+
 const listSchema = z.object({
+  tab: z.enum(['scheduled', 'sent', 'cancelled']).default('scheduled'),
+  // Optional narrower filter within the tab, e.g. status=failed on the Sent tab.
   status: z.string().optional(),
-  q: z.string().trim().optional(),
+  q: z.string().trim().max(200).optional(),
+  starred: z.enum(['true', 'false']).optional(),
   page: z.coerce.number().int().min(1).default(1),
-  pageSize: z.coerce.number().int().min(1).max(100).default(20),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
 });
 
 emailsRouter.get('/', async (req, res) => {
   const user = currentUser(req);
-  const { status, q, page, pageSize } = listSchema.parse(req.query);
+  const { tab, status, q, starred, page, pageSize } = listSchema.parse(req.query);
+  const { order } = TABS[tab];
 
-  const statuses = (status ? status.split(',') : []).filter((s): s is EmailStatus =>
-    (EMAIL_STATUSES as readonly string[]).includes(s),
-  );
-
-  const filter: Record<string, unknown> = { userId: user.id };
-  if (statuses.length) filter.status = { $in: statuses };
-  if (q) {
-    const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-    filter.$or = [{ to: rx }, { subject: rx }];
+  let statuses = TABS[tab].statuses;
+  if (status) {
+    const wanted = status.split(',').filter((s): s is EmailStatus => (EMAIL_STATUSES as readonly string[]).includes(s));
+    statuses = statuses.filter((s) => wanted.includes(s));
   }
 
-  // Scheduled: soonest first. Sent: newest first. Others: most recently updated.
-  let sort: Record<string, SortOrder> = { updatedAt: -1 };
-  if (statuses.length && statuses.every((s) => s === 'scheduled' || s === 'sending')) sort = { scheduledAt: 1 };
-  else if (statuses.length === 1 && statuses[0] === 'sent') sort = { sentAt: -1 };
+  // Elasticsearch finds the matching ids; Postgres filters, sorts and paginates them.
+  let ids: string[] | null = null;
+  let text: string | null = null;
+  let searchEngine: 'elasticsearch' | 'postgres' | null = null;
+  if (q) {
+    ids = await searchEmailIds(user.id, q);
+    if (ids) searchEngine = 'elasticsearch';
+    else {
+      text = q;
+      searchEngine = 'postgres';
+    }
+  }
 
-  const [items, total] = await Promise.all([
-    Email.find(filter)
-      .sort(sort)
-      .skip((page - 1) * pageSize)
-      .limit(pageSize)
-      .lean(),
-    Email.countDocuments(filter),
-  ]);
-
-  res.json({ items: items.map(serialize), total, page, pageSize });
+  const { items, total } = await listEmails({
+    userId: user.id,
+    statuses,
+    ids,
+    text,
+    starredOnly: starred === 'true',
+    order,
+    limit: pageSize,
+    offset: (page - 1) * pageSize,
+  });
+  res.json({ items, total, page, pageSize, searchEngine });
 });
 
 emailsRouter.get('/stats', async (req, res) => {
   const user = currentUser(req);
-  const grouped = await Email.aggregate<{ _id: EmailStatus; n: number }>([
-    { $match: { userId: new Types.ObjectId(user.id) } },
-    { $group: { _id: '$status', n: { $sum: 1 } } },
-  ]);
-  const counts = Object.fromEntries(EMAIL_STATUSES.map((s) => [s, 0])) as Record<EmailStatus, number>;
-  for (const g of grouped) counts[g._id] = g.n;
-
-  const [quota, queue] = await Promise.all([
-    getUserQuotaUsage(user.id),
+  const senders = await listActiveSenders();
+  const [counts, usage, queue] = await Promise.all([
+    countByStatus(user.id),
+    getSenderUsage(senders.map((s) => s.id)),
     emailQueue().getJobCounts('waiting', 'delayed', 'active', 'completed', 'failed', 'prioritized'),
   ]);
-
-  res.json({ counts, quota, queue });
+  res.json({
+    counts,
+    senders: senders.map((s) => ({ ...s, usedThisHour: usage.used[s.id] ?? 0 })),
+    hourlyLimitPerSender: usage.limit,
+    windowResetsAt: usage.resetsAt,
+    queue,
+  });
 });
 
+const idSchema = z.uuid();
+function parseId(raw: unknown): string {
+  const r = idSchema.safeParse(raw);
+  if (!r.success) throw new HttpError(404, 'Email not found');
+  return r.data;
+}
+
 emailsRouter.get('/:id', async (req, res) => {
-  const email = await findOwned(req.params.id, currentUser(req).id);
-  res.json({ email: serialize(email.toObject()) });
+  const email = await getEmailForUser(parseId(req.params.id), currentUser(req).id);
+  if (!email) throw new HttpError(404, 'Email not found');
+  res.json({ email });
+});
+
+emailsRouter.patch('/:id', async (req, res) => {
+  const { starred } = z.object({ starred: z.boolean() }).parse(req.body);
+  const id = parseId(req.params.id);
+  if (!(await setStarred(id, currentUser(req).id, starred))) throw new HttpError(404, 'Email not found');
+  res.json({ id, starred });
 });
 
 /** Cancel a scheduled email (only while it hasn't started sending). */
 emailsRouter.post('/:id/cancel', async (req, res) => {
   const user = currentUser(req);
-  await findOwned(req.params.id, user.id);
-  const updated = await Email.findOneAndUpdate(
-    { _id: req.params.id, userId: user.id, status: 'scheduled' },
-    { status: 'cancelled' },
-    { new: true },
-  );
-  if (!updated) throw new HttpError(409, 'Only scheduled emails can be cancelled');
-  // Even if the job is mid-pickup, the worker's claim step skips cancelled emails.
-  await removeEmailJob(updated.id as string);
-  res.json({ email: serialize(updated.toObject()) });
+  const id = parseId(req.params.id);
+  if (!(await getEmailForUser(id, user.id))) throw new HttpError(404, 'Email not found');
+  if (!(await cancelEmail(id, user.id))) throw new HttpError(409, 'Only scheduled emails can be cancelled');
+  // Even if a worker picks the job up right now, its claim step skips cancelled emails.
+  await removeEmailJob(id);
+  await updateIndexedEmail(id, { status: 'cancelled' });
+  res.json({ id, status: 'cancelled' });
 });
 
 /** Re-queue a failed email to send now. */
 emailsRouter.post('/:id/retry', async (req, res) => {
   const user = currentUser(req);
-  await findOwned(req.params.id, user.id);
-  const updated = await Email.findOneAndUpdate(
-    { _id: req.params.id, userId: user.id, status: 'failed' },
-    { status: 'scheduled', scheduledAt: new Date(), deferredUntil: null, error: null },
-    { new: true },
-  );
-  if (!updated) throw new HttpError(409, 'Only failed emails can be retried');
-  await removeEmailJob(updated.id as string);
-  await enqueueEmail(updated);
-  res.json({ email: serialize(updated.toObject()) });
+  const id = parseId(req.params.id);
+  if (!(await getEmailForUser(id, user.id))) throw new HttpError(404, 'Email not found');
+  const email = await retryEmail(id, user.id);
+  if (!email) throw new HttpError(409, 'Only failed emails can be retried');
+  await removeEmailJob(id);
+  await enqueueEmail(email);
+  await updateIndexedEmail(id, { status: 'scheduled' });
+  res.json({ id, status: 'scheduled' });
 });
-
-async function findOwned(id: string, userId: string) {
-  if (!isValidObjectId(id)) throw new HttpError(404, 'Email not found');
-  const email = await Email.findOne({ _id: id, userId });
-  if (!email) throw new HttpError(404, 'Email not found');
-  return email;
-}
-
-function serialize(e: Record<string, any>) {
-  return {
-    id: String(e._id),
-    batchId: e.batchId,
-    to: e.to,
-    subject: e.subject,
-    body: e.body,
-    status: e.status,
-    scheduledAt: e.scheduledAt,
-    deferredUntil: e.deferredUntil,
-    sentAt: e.sentAt,
-    previewUrl: e.previewUrl,
-    attempts: e.attempts,
-    error: e.error,
-    createdAt: e.createdAt,
-  };
-}

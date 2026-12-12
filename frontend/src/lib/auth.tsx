@@ -1,11 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
-import { api, tokenStore, type User } from './api'
+import { api, tokenStore } from './api'
+import type { AuthResponse, User } from './types'
 
 interface AuthState {
   user: User | null
   loading: boolean
   login: (email: string, password: string) => Promise<void>
   register: (name: string, email: string, password: string) => Promise<void>
+  /** Used after Google sign-in, which hands us a token in the URL. */
+  loginWithToken: (token: string) => Promise<void>
   logout: () => void
 }
 
@@ -36,20 +39,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('auth:expired', logout)
   }, [logout])
 
-  const handleAuth = (r: { token: string; user: User }) => {
+  const handleAuth = (r: AuthResponse) => {
     tokenStore.set(r.token)
     setUser(r.user)
   }
 
-  const login = async (email: string, password: string) =>
-    handleAuth(await api('/auth/login', { method: 'POST', body: { email, password } }))
+  const value: AuthState = {
+    user,
+    loading,
+    logout,
+    login: async (email, password) =>
+      handleAuth(await api<AuthResponse>('/auth/login', { method: 'POST', body: { email, password } })),
+    register: async (name, email, password) =>
+      handleAuth(await api<AuthResponse>('/auth/register', { method: 'POST', body: { name, email, password } })),
+    loginWithToken: async (token) => {
+      tokenStore.set(token)
+      try {
+        const r = await api<{ user: User }>('/auth/me')
+        setUser(r.user)
+      } catch (err) {
+        tokenStore.clear()
+        throw err
+      }
+    },
+  }
 
-  const register = async (name: string, email: string, password: string) =>
-    handleAuth(await api('/auth/register', { method: 'POST', body: { name, email, password } }))
-
-  return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout }}>{children}</AuthContext.Provider>
-  )
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }
 
 // eslint-disable-next-line react-refresh/only-export-components

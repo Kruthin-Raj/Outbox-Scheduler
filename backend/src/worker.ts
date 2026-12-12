@@ -1,26 +1,29 @@
 import { Worker } from 'bullmq';
 import { env } from './config/env.js';
+import { closeDb, migrate } from './lib/db.js';
 import { log, setLogTag } from './lib/logger.js';
-import { connectMongo, disconnectMongo } from './lib/mongo.js';
 import { bullConnection, closeRedis } from './lib/redis.js';
 import { closeQueue, EMAIL_QUEUE, type SendEmailJob } from './queue/emailQueue.js';
-import { closeMailer, warmUpMailer } from './services/mailer.js';
+import { syncSenders } from './repositories/senders.js';
+import { closeMailer, initMailer } from './services/mailer.js';
+import { closeSearch, ensureSearchIndex } from './services/search.js';
 import { processSendEmail } from './worker/processor.js';
 import { reconcilePendingEmails } from './worker/reconcile.js';
 
 setLogTag('worker');
 
 async function main() {
-  await connectMongo();
-  await warmUpMailer();
+  await migrate();
+  const senderEmails = await initMailer();
+  await syncSenders(senderEmails);
+  await ensureSearchIndex();
   await reconcilePendingEmails();
 
   const worker = new Worker<SendEmailJob>(EMAIL_QUEUE, processSendEmail, {
     connection: bullConnection(),
-    // How many jobs this process handles at the same time.
+    // How many emails this process works on at the same time. Safe because every
+    // send is claimed atomically in Postgres and every limit is counted in Redis.
     concurrency: env.WORKER_CONCURRENCY,
-    // Global throttle stored in Redis: shared by every worker process on this queue.
-    limiter: { max: env.GLOBAL_RATE_LIMIT_MAX, duration: env.GLOBAL_RATE_LIMIT_DURATION_MS },
   });
 
   worker.on('failed', (job, err) => {
@@ -32,8 +35,8 @@ async function main() {
 
   log.info(
     `worker started: concurrency=${env.WORKER_CONCURRENCY}, ` +
-      `global limit=${env.GLOBAL_RATE_LIMIT_MAX}/${env.GLOBAL_RATE_LIMIT_DURATION_MS}ms, ` +
-      `per-user=${env.MAX_EMAILS_PER_HOUR_PER_USER}/hour, min delay=${env.MIN_DELAY_BETWEEN_EMAILS_MS}ms`,
+      `min delay between sends=${env.MIN_DELAY_BETWEEN_EMAILS_MS}ms per sender, ` +
+      `limit=${env.MAX_EMAILS_PER_HOUR_PER_SENDER}/hour per sender`,
   );
 
   let stopping = false;
@@ -45,8 +48,9 @@ async function main() {
     await worker.close();
     await closeQueue();
     closeMailer();
+    await closeSearch();
     await closeRedis();
-    await disconnectMongo();
+    await closeDb();
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));

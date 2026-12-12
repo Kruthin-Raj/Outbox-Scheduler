@@ -1,8 +1,21 @@
-# Optional: run Redis and MongoDB in Docker instead of installing them.
+# Optional: run Postgres, Redis and Elasticsearch in Docker instead of installing them.
 #   docker compose up -d
+# Matches the defaults in backend/.env.example, except DATABASE_URL, which should be
+#   postgres://outbox:outbox@127.0.0.1:5432/outbox_scheduler
 services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: outbox
+      POSTGRES_PASSWORD: outbox
+      POSTGRES_DB: outbox_scheduler
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+
   redis:
-    image: redis:7-alpine
+    image: redis:8-alpine
     # appendonly = write every change to disk, so delayed jobs survive a Redis restart.
     # noeviction = never silently drop keys when memory is full (BullMQ requires this).
     command: redis-server --appendonly yes --maxmemory-policy noeviction
@@ -11,13 +24,18 @@ services:
     volumes:
       - redis-data:/data
 
-  mongo:
-    image: mongo:7
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
     ports:
-      - "27017:27017"
+      - "9200:9200"
     volumes:
-      - mongo-data:/data/db
+      - es-data:/usr/share/elasticsearch/data
 
 volumes:
+  postgres-data:
   redis-data:
-  mongo-data:
+  es-data:

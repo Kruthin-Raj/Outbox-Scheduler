@@ -1,15 +1,20 @@
 import { Router } from 'express';
-import mongoose from 'mongoose';
+import { dbIsUp } from '../lib/db.js';
 import { redis } from '../lib/redis.js';
+import { searchIsUp } from '../services/search.js';
 
 export const healthRouter = Router();
 
+/** 200 when Postgres and Redis are reachable. Elasticsearch is reported but optional. */
 healthRouter.get('/', async (_req, res) => {
-  const mongo = mongoose.connection.readyState === 1 ? 'up' : 'down';
-  const redisStatus = await redis()
-    .ping()
-    .then(() => 'up')
-    .catch(() => 'down');
-  const ok = mongo === 'up' && redisStatus === 'up';
-  res.status(ok ? 200 : 503).json({ ok, mongo, redis: redisStatus });
+  const [postgres, redisStatus, elasticsearch] = await Promise.all([
+    dbIsUp().then((up) => (up ? 'up' : 'down')),
+    redis()
+      .ping()
+      .then(() => 'up')
+      .catch(() => 'down'),
+    searchIsUp(),
+  ]);
+  const ok = postgres === 'up' && redisStatus === 'up';
+  res.status(ok ? 200 : 503).json({ ok, postgres, redis: redisStatus, elasticsearch });
 });

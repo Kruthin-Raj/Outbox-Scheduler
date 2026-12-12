@@ -1,11 +1,25 @@
+/** "Tue 9:15:12 AM" - used in the Scheduled list pills (as in the design). */
+export function formatPillTime(iso: string): string {
+  const d = new Date(iso)
+  const sameDay = d.toDateString() === new Date().toDateString()
+  const time = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+  if (sameDay) return `Today ${time}`
+  const withinWeek = Math.abs(d.getTime() - Date.now()) < 6 * 86_400_000
+  const day = withinWeek
+    ? d.toLocaleDateString('en-US', { weekday: 'short' })
+    : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  return `${day} ${time}`
+}
+
+/** "Nov 3, 10:23 AM" - used on the email detail page. */
 export function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return '-'
-  return new Date(iso).toLocaleString(undefined, {
-    day: '2-digit',
+  return new Date(iso).toLocaleString('en-US', {
     month: 'short',
-    hour: '2-digit',
+    day: 'numeric',
+    year: new Date(iso).getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+    hour: 'numeric',
     minute: '2-digit',
-    second: '2-digit',
   })
 }
 
@@ -35,8 +49,15 @@ export function toLocalInputValue(d: Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-/** Pull every email address out of free text or CSV content. */
-export function extractEmails(text: string): string[] {
-  const matches = text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) ?? []
-  return [...new Set(matches.map((m) => m.toLowerCase()))]
+/** When an email will actually go out (a rate-limit deferral overrides the original time). */
+export function dueAt(e: { scheduledAt: string; deferredUntil: string | null }): string {
+  return e.deferredUntil && new Date(e.deferredUntil) > new Date(e.scheduledAt) ? e.deferredUntil : e.scheduledAt
 }
+
+export const initials = (name: string) =>
+  name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]!.toUpperCase())
+    .join('') || '?'

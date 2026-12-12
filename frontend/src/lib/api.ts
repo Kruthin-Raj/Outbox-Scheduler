@@ -1,5 +1,11 @@
-// Thin fetch wrapper: adds the JWT and turns error responses into ApiError.
-const BASE = import.meta.env.VITE_API_URL ?? '/api'
+import type { FieldError } from './types'
+
+// When the frontend is hosted separately (e.g. Vercel), VITE_API_URL points at the
+// backend, e.g. https://outbox-api.example.com/api. Locally Vite proxies /api.
+export const API_BASE = (import.meta.env.VITE_API_URL ?? '/api').replace(/\/+$/, '')
+/** Backend origin (for links that are not under /api, like the queue dashboard). */
+export const BACKEND_ORIGIN = API_BASE.replace(/\/api$/, '')
+
 const TOKEN_KEY = 'outbox_token'
 
 export const tokenStore = {
@@ -10,19 +16,20 @@ export const tokenStore = {
 
 export class ApiError extends Error {
   status: number
-  details?: { field: string; message: string }[]
-  constructor(status: number, message: string, details?: { field: string; message: string }[]) {
+  details?: FieldError[]
+  constructor(status: number, message: string, details?: FieldError[]) {
     super(message)
     this.status = status
     this.details = details
   }
 }
 
+/** Thin fetch wrapper: adds the JWT, sends/parses JSON and turns errors into ApiError. */
 export async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
   const token = tokenStore.get()
   let res: Response
   try {
-    res = await fetch(`${BASE}${path}`, {
+    res = await fetch(`${API_BASE}${path}`, {
       method: init.method ?? 'GET',
       headers: {
         'Content-Type': 'application/json',
@@ -41,40 +48,4 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
   return data as T
 }
 
-// ---- Shared types (mirror the backend responses) ----
-export type EmailStatus = 'scheduled' | 'sending' | 'sent' | 'failed' | 'cancelled'
-
-export interface User {
-  id: string
-  name: string
-  email: string
-}
-
-export interface EmailItem {
-  id: string
-  batchId: string
-  to: string
-  subject: string
-  body: string
-  status: EmailStatus
-  scheduledAt: string
-  deferredUntil: string | null
-  sentAt: string | null
-  previewUrl: string | null
-  attempts: number
-  error: string | null
-  createdAt: string
-}
-
-export interface EmailPage {
-  items: EmailItem[]
-  total: number
-  page: number
-  pageSize: number
-}
-
-export interface Stats {
-  counts: Record<EmailStatus, number>
-  quota: { used: number; limit: number; resetsAt: string }
-  queue: Record<string, number>
-}
+export const errorMessage = (err: unknown) => (err instanceof Error ? err.message : 'Something went wrong')

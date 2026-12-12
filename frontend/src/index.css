@@ -1,7 +1,50 @@
 @import "tailwindcss";
 
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-logo: "Silkscreen", "Courier New", monospace;
+
+  /* Brand green from the design */
+  --color-brand-50: #eef9f1;
+  --color-brand-100: #e1f4e7;
+  --color-brand-200: #bfe6cb;
+  --color-brand-500: #12b24b;
+  --color-brand-600: #00a63e;
+  --color-brand-700: #008c34;
+}
+
 @layer base {
   html {
-    @apply bg-slate-50 text-slate-900 antialiased;
+    @apply bg-white text-neutral-900 antialiased;
   }
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+/* Body text written in the compose editor, and shown on the detail page. */
+.rich-content {
+  @apply text-sm leading-relaxed text-neutral-800;
+}
+.rich-content p,
+.rich-content div {
+  @apply min-h-[1.25rem];
+}
+.rich-content ul {
+  @apply my-1 list-disc pl-6;
+}
+.rich-content ol {
+  @apply my-1 list-decimal pl-6;
+}
+.rich-content blockquote {
+  @apply my-2 border-l-4 border-amber-300 bg-amber-50 px-3 py-2;
+}
+.rich-content a {
+  @apply text-brand-700 underline;
+}
+
+/* Placeholder for the contentEditable editor */
+.rich-editor:empty::before {
+  content: attr(data-placeholder);
+  @apply pointer-events-none text-neutral-400;
 }
